@@ -17,6 +17,8 @@ ready=False
 options={}
 save_options=None
 def reason(s):
+    if s.endswith(' path changed'):return s.split()[0]+' 防火墙路径已过期'
+    if s=='path audit failed':return '应用路径检查失败'
     labels={'unexpected exit':'出口与指定 IP 不符','exit unavailable':'出口探测失败',
             'proxy missing':'本地代理端口未监听','proxy settings':'系统代理关闭、不支持或端口不一致',
             'firewall unknown':'无法读取防火墙','exposed TCP':'代理 TCP 监听非回环地址',
@@ -258,11 +260,14 @@ def draw():
     elif page in names:body_details(apps)
     else:draw_history(issues)
     box(16,458,380,1,line)
-    btn('logs','返回概览' if page=='history' else '监测日志',16,471,130,39)
+    fix=needs_repair() and page in ('home','alerts','Claude','Muse','Codex','Antigravity')
+    btn('logs','返回概览' if page=='history' else '监测日志',16,471,100 if fix else 130,39)
+    if fix:btn('repair','正在修复…' if repairing else '修复应用路径',124,471,142,39,True)
+    left=274 if fix else 156
     if pending:
-        box(156,471,240,39,'21443F',9)
-        label('正在检查  ·  %d 秒'%int(time.monotonic()-pending),156,471,240,39,14,green,True,1)
-    else:btn('check','检查完成  ✓' if time.monotonic()-lastcheck<4 else '立即检查',156,471,240,39,True)
+        box(left,471,396-left,39,'21443F',9)
+        label('检查中 %d 秒'%int(time.monotonic()-pending),left,471,396-left,39,13,green,True,1)
+    else:btn('check','检查完成  ✓' if time.monotonic()-lastcheck<4 else '立即检查',left,471,396-left,39,not fix)
 def paint(h):
     global dc
     dest,ps=w.BeginPaint(h)
@@ -307,9 +312,61 @@ def goto(dest):
     page=dest;offset=0;hot=pressed=''
     if dest=='history':read_history()
     repaint()
+REPAIRED=c.WM_APP+9
+repairing=False
+def needs_repair():
+    return repairing or any(x.endswith((' uncovered path',' path changed')) or x.startswith('firewall/path: ') and x.split(': ')[-1] in ('Claude','MuseRoot','MuseFile','MuseChrome','CodexDesktop','CodexMode','CodexCore','Antigravity','AgyHelper','AgyRtc','LanguageServer') for x in snapshot.get('issues',[]))
+
+def repair_command():
+    import hashlib
+    script=root/'RepairPaths.ps1'
+    if hashlib.sha256(script.read_bytes().replace(b'\r\n',b'\n')).hexdigest()!='044e4723ab3d385ada8f92161c3584cd42f33c74d26a3e3df1bfe98ca8cdf576':
+        raise ValueError('helper changed')
+    return [os.path.join(os.environ['SystemRoot'],'System32','WindowsPowerShell','v1.0','powershell.exe'),
+            '-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',str(script)]
+
+def run_repair():
+    import subprocess,json,re,win32process,win32event,pythoncom
+    from win32com.shell import shell,shellcon
+    cmd=repair_command()
+    plan=json.loads(subprocess.run(cmd,creationflags=subprocess.CREATE_NO_WINDOW,capture_output=True,
+                                   check=True,timeout=75).stdout.decode('utf-8-sig'))
+    items=plan['items']
+    if not items:return 3
+    if len(items)>16 or not re.fullmatch('[A-F0-9]{64}',plan['hash']):return 1
+    lines=['只更新以下出站阻止规则的程序路径。','']
+    for item in items:
+        lines.append(item['App']+' · '+item['Name']+' → '+pathlib.Path(item['New']).name)
+    lines.extend(['','将备份旧路径并启用 120 秒回滚。非代理连接可能中断。','是否继续？'])
+    if w.MessageBox(0,'\n'.join(lines),TITLE,0x40124)!=6:return 2
+    pythoncom.CoInitialize()
+    try:
+        repair_command()
+        proc=shell.ShellExecuteEx(fMask=shellcon.SEE_MASK_NOCLOSEPROCESS,lpVerb="runas",
+            lpFile=cmd[0],lpParameters=subprocess.list2cmdline(cmd[1:]+['-Apply','-Expected',plan['hash']]),nShow=c.SW_HIDE)
+        handle=proc['hProcess']
+        win32event.WaitForSingleObject(handle,win32event.INFINITE)
+        code=win32process.GetExitCodeProcess(handle)
+        handle.Close()
+        return 1 if code else 0
+    finally:pythoncom.CoUninitialize()
+
+def repair_worker():
+    try:code=run_repair()
+    except Exception as exc:code=2 if getattr(exc,'winerror',None)==1223 else 1
+    w.PostMessage(hwnd,REPAIRED,code,0)
+
+def repair():
+    global repairing
+    if repairing or pending:return
+    repairing=True
+    repaint()
+    threading.Thread(target=repair_worker,daemon=True).start()
+
+
 def scan():
     global pending
-    if pending:return
+    if pending or repairing:return
     pending=time.monotonic();refresh.set();repaint()
 def act(key):
     global only_errors,offset,viewed
@@ -320,6 +377,7 @@ def act(key):
     elif key=='back':goto('history' if page=='event' else 'home')
     elif key=='logs':goto('home' if page=='history' else 'history')
     elif key=='check':scan()
+    elif key=='repair':repair()
     elif key in names or key in ('alerts','checks'):goto(key)
     elif key in ('all','errors'):
         only_errors=key=='errors';offset=0;repaint()
@@ -335,6 +393,7 @@ def menu():
     m=w.CreatePopupMenu()
     try:
         for i,name in enumerate(['查看状态','立即检查','监测日志','退出本次监测','关闭出口探测' if options.get('probe') else '开启出口探测…','取消固定 IP' if options.get('expected') else '固定当前出口 IP','端口设置…'],1):w.AppendMenu(m,c.MF_STRING,i,name)
+        w.AppendMenu(m,c.MF_STRING,8,'检查并修复应用路径…')
         try:w.SetForegroundWindow(hwnd)
         except w.error:pass
         choice=w.TrackPopupMenu(m,c.TPM_RETURNCMD|c.TPM_RIGHTBUTTON,*anchor,0,hwnd,None)
@@ -363,11 +422,19 @@ def menu():
             try:save_options()
             except OSError:w.MessageBox(hwnd,'本次设置无法保存。',TITLE,48)
             scan()
-        if choice==4:stopfile.touch();refresh.set()
+        if choice==8:repair()
+        if choice==4 and not repairing:stopfile.touch();refresh.set()
     finally:inmenu=False;w.DestroyMenu(m)
 def proc(h,msg,wp,lp):
     global anchor,away,hot,pressed,pending,lastcheck,offset,ready
-    if msg==restart:ready=False;icon(True)
+    global repairing
+    if msg==REPAIRED:
+        repairing=False
+        scan()
+        if wp!=2:
+            msgtext={0:'路径已更新并核验，正在复检。',3:'没有可安全迁移的旧规则。未创建或修改任何规则。'}.get(wp,'修复未完成。请核对签名、安装位置、权限和复检结果。')
+            w.MessageBox(0,msgtext,TITLE,0x40000|(48 if wp==1 else 64))
+    elif msg==restart:ready=False;icon(True)
     elif msg==CALL:
         if lp==c.WM_MOUSEMOVE and mode!='panel' and not inmenu:
             if mode=='hidden' and time.monotonic()>=inhibit:

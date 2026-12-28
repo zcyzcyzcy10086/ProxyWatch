@@ -35,7 +35,7 @@ class Checks(unittest.TestCase):
             self.assertEqual(app.firewall(), ['firewall Private'])
 
     def test_probe(self):
-        with patch.object(app,'collect',return_value=({},[],8080,{1})), \
+        with patch.object(app,'audit_paths',return_value=[]), patch.object(app,'collect',return_value=({},[],8080,{1})), \
              patch.object(app,'firewall',return_value=[]), \
              patch.object(app,'probe',return_value='192.0.2.1') as net:
             with patch.dict(app.Tray.options, {}, clear=True):
@@ -44,3 +44,14 @@ class Checks(unittest.TestCase):
                 app.Tray.options.update(probe=True, expected='192.0.2.2')
                 self.assertIn('unexpected exit',app.worker(True)['issues'])
 
+
+    def test_path_alerts(self):
+        with patch.object(app,'command',return_value='Codex\nMuse'):
+            self.assertEqual(app.audit_paths(),['Codex path changed','Muse path changed'])
+        with patch.object(app.Tray,'snapshot',{'issues':['Antigravity path changed']}):
+            self.assertTrue(app.Tray.needs_repair())
+
+    def test_cancel_repair(self):
+        data = b'{"hash":"'+b'A'*64+b'","items":[{"App":"Muse","Name":"fixture","New":"Muse.Root.exe"}]}'
+        with patch('subprocess.run',return_value=Obj(stdout=data)), patch.object(app.Tray.w,'MessageBox',return_value=7):
+            self.assertEqual(app.Tray.run_repair(),2)

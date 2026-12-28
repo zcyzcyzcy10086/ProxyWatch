@@ -140,6 +140,14 @@ def record(errors, stamp):
         f.write(stamp + " " + (", ".join(errors) or "checks passed") + "\n")
 
 
+def audit_paths():
+    try:
+        apps = command(Tray.repair_command() + ['-Audit'], 65).splitlines()
+        return [name + ' path changed' for name in apps if name]
+    except Exception:
+        return ['path audit failed']
+
+
 def worker(once=False):
     due = next_ip = 0
     previous = last = ip = None
@@ -149,7 +157,7 @@ def worker(once=False):
         now = time.monotonic()
         try:
             if manual or now >= due:
-                fw = firewall()
+                fw = firewall() + audit_paths()
                 due = now + 300
             counts, errors, port, listeners = collect()
             errors += fw
@@ -193,7 +201,7 @@ def save():
 def main():
     if "--test" in sys.argv:
         result = worker(True)
-        return int("port" not in result or "firewall unknown" in result["issues"])
+        return int("port" not in result or "firewall unknown" in result["issues"] or "path audit failed" in result["issues"])
     kernel = ctypes.windll.kernel32
     kernel.CreateMutexW.restype = ctypes.c_void_p
     lock = kernel.CreateMutexW(None, False, "Local\\ProxyWatchTray01")
