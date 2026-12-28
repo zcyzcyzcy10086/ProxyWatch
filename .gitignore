@@ -1,0 +1,10 @@
+.venv/
+.browser/
+*.log
+*.spec
+build/
+dist/
+__pycache__/
+*.zip
+*.sha256
+*.json
