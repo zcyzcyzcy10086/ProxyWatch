@@ -1,6 +1,11 @@
 # In-memory fixtures only. Never modify Windows rules.
 . "$PSScriptRoot\RepairPaths.ps1" -Library
 function Assert-Case($valid,$label){if(!$valid){throw "Failed $label"}}
+if($PSVersionTable.PSEdition -eq 'Desktop'){
+    $nativeModules=Join-Path $PSHOME 'Modules'
+    Assert-Case ((Get-Command Get-AuthenticodeSignature).Module.Path.StartsWith($nativeModules,[StringComparison]::OrdinalIgnoreCase)) 'signature module resolution'
+    Assert-Case ((Get-Command Get-NetFirewallRule).Module.Path.StartsWith($nativeModules,[StringComparison]::OrdinalIgnoreCase)) 'firewall module resolution'
+}
 $packages=@{}
 foreach($app in $catalog.Keys){
     $name,$publisher,$signer,$files=$catalog[$app]

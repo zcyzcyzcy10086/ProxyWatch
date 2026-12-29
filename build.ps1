@@ -10,7 +10,7 @@ if ($LASTEXITCODE) { throw 'Build failed' }
 Copy-Item README.md dist\ProxyWatch
 $proc = Start-Process .\dist\ProxyWatch\ProxyWatch.exe -ArgumentList '--test' -WindowStyle Hidden -Wait -PassThru
 if ($proc.ExitCode) { throw 'Packaged smoke test failed' }
-$file='ProxyWatch-v0.2.0-beta.1-windows-x64.zip'
+$file='ProxyWatch-v0.2.1-beta.1-windows-x64.zip'
 Compress-Archive -Path dist\ProxyWatch -DestinationPath $file -Force
 $hash=(Get-FileHash $file -Algorithm SHA256).Hash
 "$hash  $file" | Set-Content "$file.sha256" -Encoding ascii

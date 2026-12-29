@@ -1,4 +1,5 @@
-"""ProxyWatch for Windows. No elevation or controller access."""
+"""ProxyWatch for Windows. Monitoring and repair preview run without elevation."""
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import datetime
 import ipaddress
@@ -63,18 +64,52 @@ def firewall():
     return ["firewall unknown"]
 
 
-def probe(port):
-    # Never retry without a proxy, even when NO_PROXY is set.
+PROBE_TIMEOUT=8
+PROBE_URLS=('https://api.ipify.org','https://www.cloudflare.com/cdn-cgi/trace')
+PROBE_TIMINGS=('connect','tls','first_byte','total')
+def probe_site(url, port):
+    cmd=system / 'curl.exe'
+    started=time.monotonic()
+    result={'url':url,'error':''}
     try:
-        text = command([system / "curl.exe", "-q", "--proxy", f"http://127.0.0.1:{port}",
-                        "--noproxy", "localhost", "-fsS", "--max-time", "5",
-                        "--max-filesize", "128", "https://api.ipify.org"], 7)
-        ip = ipaddress.ip_address(text)
-        if ip.is_global:
-            return str(ip)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return ""
+        reply=subprocess.run(
+            [str(cmd),'-q','--proxy',f'http://127.0.0.1:{port}','--noproxy','localhost',
+             '-fsS','--connect-timeout','5','--max-time',str(PROBE_TIMEOUT),'--max-filesize','4096',
+             '--write-out','\nPROBE %{http_connect} %{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}',url],
+            capture_output=True,timeout=PROBE_TIMEOUT+3,creationflags=subprocess.CREATE_NO_WINDOW)
+        raw,_,stats=reply.stdout.decode('ascii',errors='replace').rpartition('\nPROBE ')
+        values=stats.split()
+        result['curl_code']=reply.returncode
+        if len(values)==6:
+            result['proxy_http'],result['http']=map(int,values[:2])
+            result['seconds']=dict(zip(PROBE_TIMINGS,map(float,values[2:])))
+        if reply.returncode:
+            result['error']=' '.join(reply.stderr.decode('utf-8',errors='replace').split())[:600] or f'curl exited with code {reply.returncode}'
+        else:
+            raw=raw.strip()
+            value=next((line[3:] for line in raw.splitlines() if line.startswith('ip=')),raw)
+            try:
+                ip=ipaddress.ip_address(value)
+                if ip.is_global:
+                    return str(ip),result
+                result['error']='Response IP is not public'
+            except ValueError:
+                result['error']='Response did not contain a valid IP'
+    except subprocess.TimeoutExpired as exc:
+        detail=' '.join((exc.stderr or b'').decode('utf-8',errors='replace').split())[:600]
+        result['error']='curl process deadline exceeded'+(f' ({detail})' if detail else '')
+    except (OSError,ValueError) as exc:
+        result['error']=f'{type(exc).__name__}: {exc}'[:600]
+    finally:
+        result['elapsed_ms']=round((time.monotonic()-started)*1000)
+    return '',result
+
+def probe(port):
+    ip, primary = probe_site(PROBE_URLS[0], port)
+    if ip:
+        return ip, None
+    ip, fallback = probe_site(PROBE_URLS[1], port)
+    return ip, {"attempts": [primary, fallback], "recovered": bool(ip)}
 
 
 def local(address):
@@ -133,11 +168,15 @@ def collect():
     return counts, errors, port, listeners
 
 
-def record(errors, stamp):
+def append_event(stamp, message):
     if log.exists() and log.stat().st_size > 131072:
         os.replace(log, state / "previous.log")
     with log.open("a", encoding="utf8") as f:
-        f.write(stamp + " " + (", ".join(errors) or "checks passed") + "\n")
+        f.write(stamp + " " + message + "\n")
+
+
+def record(errors, stamp):
+    append_event(stamp, ", ".join(errors) or "checks passed")
 
 
 def audit_paths():
@@ -149,47 +188,100 @@ def audit_paths():
 
 
 def worker(once=False):
-    due = next_ip = 0
-    previous = last = ip = None
-    checked = ""
-    manual = False
-    while once or not stop.exists():
-        now = time.monotonic()
-        try:
-            if manual or now >= due:
-                fw = firewall() + audit_paths()
-                due = now + 300
-            counts, errors, port, listeners = collect()
-            errors += fw
-            enabled = Tray.options.get("probe", False)
-            key = (port, sorted(str(pid) for pid in listeners), enabled)
-            if key != previous:
-                ip, checked, next_ip, previous = None, "", 0, key
-            if enabled and listeners and (manual or now >= next_ip):
-                ip = probe(port)
-                checked = datetime.datetime.now().isoformat(timespec="seconds")
-                next_ip = now + 60
-            if ip == "":
-                errors.append("exit unavailable")
-            elif ip and Tray.options.get("expected") and ip != Tray.options["expected"]:
-                errors.append("unexpected exit")
-            data = dict(apps=counts, port=port, exit_ip=ip, verified_at=checked)
-        except Exception as exc:
-            data, errors = {"apps": {}}, ["check failed: " + type(exc).__name__]
-            due = 0
-        stamp = datetime.datetime.now().isoformat(timespec="seconds")
-        data.update(time=stamp, issues=errors, manual=manual)
-        if once:
-            return data
-        if errors != last or manual:
+    audit_due = probe_due = 0
+    audit_job = probe_job = None
+    audit_issues = []
+    last_issues = None
+    probe_key = current_key = None
+    exit_ip, verified_at, last_probe_diagnosis = None, "", ""
+    requested_at = completed_at = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        while once or not stop.exists():
+            now = time.monotonic()
+            current_request = Tray.requested_at
+            if current_request > requested_at:
+                requested_at = current_request
+                if audit_job is None:
+                    audit_due = 0
+                if probe_job is None:
+                    probe_due = 0
+
+            if audit_job is None and now >= audit_due:
+                audit_job = pool.submit(audit)
+                audit_due = now + 300
+            if once or (audit_job is not None and audit_job.done()):
+                audit_issues = audit_job.result()
+                audit_job = None
+
+            options = Tray.options.copy()
             try:
-                record(errors, stamp)
+                counts, errors, port, listeners = collect()
+            except (OSError, ValueError, psutil.Error) as exc:
+                counts, port, listeners = {}, None, set()
+                errors = ["check failed: " + type(exc).__name__]
+
+            enabled = options.get("probe", False)
+            key = (port, frozenset(listeners), enabled)
+            if key != current_key:
+                current_key = key
+                exit_ip, verified_at, probe_due = None, "", 0
+
+            diagnosis = None
+            if probe_job is not None and probe_job.done():
+                observed, diagnosis = probe_job.result()
+                probe_job = None
+                if probe_key == key:
+                    exit_ip = observed
+                    verified_at = timestamp()
+                    probe_due = now + (60 if exit_ip else 15)
+
+            if enabled and listeners and probe_job is None and now >= probe_due:
+                probe_key = key
+                probe_job = pool.submit(probe, port)
+                if once:
+                    exit_ip, diagnosis = probe_job.result()
+                    probe_job = None
+                    verified_at = timestamp()
+
+            errors = errors + audit_issues
+            if exit_ip == "":
+                errors.append("exit unavailable")
+            elif exit_ip and options.get("expected") and exit_ip != options["expected"]:
+                errors.append("unexpected exit")
+
+            stamp = timestamp()
+            manual = requested_at > completed_at and audit_job is None and probe_job is None
+            if manual:
+                completed_at = requested_at
+            if diagnosis:
+                last_probe_diagnosis = datetime.datetime.now().isoformat(timespec="milliseconds")
+            data = dict(time=stamp, apps=counts, exit_ip=exit_ip, verified_at=verified_at,
+                        issues=errors, manual=manual, manual_completed_at=completed_at,
+                        auditing=audit_job is not None, last_probe_diagnosis=last_probe_diagnosis)
+            if port is not None:
+                data["port"] = port
+            if once:
+                return data
+
+            try:
+                if diagnosis:
+                    append_event(stamp, "probe " + json.dumps(diagnosis, ensure_ascii=False, separators=(",", ":")))
+                if (errors != last_issues or manual) and (errors or audit_job is None):
+                    record(errors, stamp)
+                    last_issues = errors
             except OSError:
                 errors.append("log failed")
-        last = errors
-        Tray.notify(data)
-        manual = Tray.refresh.wait(5)
-        Tray.refresh.clear()
+            Tray.notify(data)
+            Tray.refresh.wait(1 if audit_job or probe_job else 5)
+            Tray.refresh.clear()
+
+
+def timestamp():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def audit():
+    return firewall() + audit_paths()
 
 
 def save():

@@ -1,5 +1,5 @@
 """Win32 notification area and on-demand status window, in the monitor process."""
-import ctypes, os, pathlib, sys, time, threading
+import ctypes, json, os, pathlib, sys, time, threading
 import win32api as api, win32con as c, win32gui as w
 
 root=pathlib.Path(__file__).resolve().parent
@@ -16,7 +16,15 @@ started=time.monotonic()
 ready=False
 options={}
 save_options=None
+def probe_event(s):
+    if s.startswith('probe {'):
+        try:return json.loads(s[6:])
+        except ValueError:return None
+    return None
 def reason(s):
+    probe=probe_event(s)
+    if probe:
+        return '出口探测失败 · 备用站已恢复' if probe.get('recovered') else '出口探测失败 · 查看各站点详情'
     if s.endswith(' path changed'):return s.split()[0]+' 防火墙路径已过期'
     if s=='path audit failed':return '应用路径检查失败'
     labels={'unexpected exit':'出口与指定 IP 不符','exit unavailable':'出口探测失败',
@@ -65,14 +73,17 @@ anchor=(0,0)
 away=0
 inhibit=0
 pending=0
-lastcheck=0
+requested_at=0
+feedback=""
+feedback_error=False
 history=[]
+last_history_probe=""
 only_errors=False
 offset=0
 viewed=None
 inmenu=False
 width=412
-height=524
+height=552
 names=['Claude','Codex','Antigravity','Muse','ClaudeCode']
 tags=['Cl','Co','Ag','M','CC']
 inks=['FFB18E','90B8FF','90D4FA','C9AEFF','FFB18E']
@@ -177,7 +188,8 @@ def draw_summary(issues,apps):
     else:label('代理探测结果不能证明单个应用的最终出口',19,y+5,375,28,12,muted)
 
 def read_history():
-    global history
+    global history,last_history_probe
+    last_history_probe=snapshot.get("last_probe_diagnosis","")
     history=[]
     for f in (logfile,logfile.with_name('previous.log')):
         if not f.exists():continue
@@ -185,7 +197,7 @@ def read_history():
             for row in reversed(f.read_text(encoding='utf8',errors='replace').splitlines()):
                 if len(row)<20:continue
                 msg=row[20:]
-                history.append((row[:19].replace('T',' '),[] if msg=='checks passed' else msg.split(', ')))
+                history.append((row[:19].replace('T',' '),[] if msg=='checks passed' else [msg] if msg.startswith('probe {') else msg.split(', ')))
         except OSError:history.append(('读取失败',['status write failed']))
 def body_details(apps):
     d=apps.get(page)
@@ -205,20 +217,39 @@ def checks(issues):
         ('端口绑定','检测非回环监听，不代表外网已可访问',('exposed','missing')),
         ('系统防火墙','公用、专用及域配置文件是否启用',('firewall',)),
         ('应用连接','抽查公网 TCP，UDP 仅显示端点数',('TCP unexpected','unexpected TCP')),
-        ('出口探测','通过本机代理访问 ipify',('exit',))]):
+        ('出口探测','通过本机代理检测出口 IP',('exit',))]):
         y=104+61*j
         bad=any(any(k in s.lower() for k in keys) for s in issues)
-        unknown=(j==4 and not snapshot.get("verified_at")) or (j==1 and "proxy missing" in issues) or not snapshot or any(s.startswith('check failed') for s in issues)
+        unknown=(j==2 and snapshot.get('auditing')) or (j==4 and not snapshot.get("verified_at")) or (j==1 and "proxy missing" in issues) or not snapshot or any(s.startswith('check failed') for s in issues)
         box(16,y,380,55,card,10)
         label(title,30,y+5,260,22,14,fg,True)
         label(desc,30,y+27,305,22,12,muted)
         label('未知' if unknown else '需核对' if bad else '通过',307,y,72,55,13,muted if unknown else warn if bad else green,True,2)
     label('连接约 5 秒  ·  出口 60 秒  ·  防火墙 5 分钟',19,413,380,30,12,muted)
+def draw_probe_detail(record):
+    for i,attempt in enumerate(record.get('attempts',[])[:2]):
+        y=104+i*95
+        box(16,y,380,87,card,8)
+        host=attempt['url'].split('/')[2]
+        error=attempt.get('error')
+        code=attempt.get('curl_code')
+        label(f'{host}   ·   {attempt["elapsed_ms"]/1000:.2f} 秒',27,y+4,358,23,14,warn if error else green,True)
+        timing=attempt.get('seconds',{})
+        meta=f'curl {code if code is not None else "—"}  ·  HTTP {attempt.get("http") or "—"}'
+        if timing:
+            meta+=f'  ·  TLS {timing["tls"]:.2f}s  ·  首字节 {timing["first_byte"]:.2f}s'
+        label(meta,27,y+28,358,23,12,muted)
+        label(error or '收到有效公网 IP',27,y+53,358,25,12,fg)
+    btn('copy_probe','复制完整诊断',16,415,134,30)
 def draw_history(issues):
     global offset
     if page in ('event','alerts'):
         when,items=viewed if page=='event' else ('当前告警',issues)
         label(when,20,58,370,34,17,fg,True)
+        diagnosis=probe_event(items[0]) if items else None
+        if diagnosis:
+            draw_probe_detail(diagnosis)
+            return
         if not items:label('当次检查未发现异常',20,120,362,46,16,green)
         for i,s in enumerate(items[offset:offset+6]):
             y=111+i*49;box(16,y,380,44,card,8)
@@ -261,13 +292,18 @@ def draw():
     else:draw_history(issues)
     box(16,458,380,1,line)
     fix=needs_repair() and page in ('home','alerts','Claude','Muse','Codex','Antigravity')
-    btn('logs','返回概览' if page=='history' else '监测日志',16,471,100 if fix else 130,39)
-    if fix:btn('repair','正在修复…' if repairing else '修复应用路径',124,471,142,39,True)
+    if repairing:
+        message='正在核对路径。请留意修复确认或 Windows 授权窗口。'
+    elif pending:
+        message=feedback or ('正在复检代理、防火墙与应用连接 · %d 秒'%int(time.monotonic()-pending))
+    else:
+        message=feedback or ('代理出口探测失败，应用连接状态另见详情。' if 'exit unavailable' in issues else '')
+    label(message,19,464,374,27,12,warn if feedback_error and not pending else muted)
+    btn('logs','返回概览' if page=='history' else '监测日志',16,500,100 if fix else 130,39)
+    if fix:
+        btn('repair','正在核对…' if repairing else '修复应用路径',124,500,142,39,True)
     left=274 if fix else 156
-    if pending:
-        box(left,471,396-left,39,'21443F',9)
-        label('检查中 %d 秒'%int(time.monotonic()-pending),left,471,396-left,39,13,green,True,1)
-    else:btn('check','检查完成  ✓' if time.monotonic()-lastcheck<4 else '立即检查',left,471,396-left,39,not fix)
+    btn('check','检查中…' if pending else '立即检查',left,500,396-left,39,not fix and not pending)
 def paint(h):
     global dc
     dest,ps=w.BeginPaint(h)
@@ -292,7 +328,7 @@ def display(compact=False):
     global mode,scale,width,height,away,hot,pressed
     mode='hover' if compact else 'panel'
     hot=pressed='';away=0
-    width,height=(389,379) if compact else (412,524)
+    width,height=(389,379) if compact else (412,552)
     left,top,right,bottom=api.GetMonitorInfo(api.MonitorFromPoint(anchor,c.MONITOR_DEFAULTTONEAREST))['Work']
     scale=min(user.GetDpiForSystem()/96,(right-left-16)/width,(bottom-top-16)/height)
     x=max(left+8,min(anchor[0]-px(width)+24,right-px(width)-8))
@@ -320,7 +356,7 @@ def needs_repair():
 def repair_command():
     import hashlib
     script=root/'RepairPaths.ps1'
-    if hashlib.sha256(script.read_bytes().replace(b'\r\n',b'\n')).hexdigest()!='044e4723ab3d385ada8f92161c3584cd42f33c74d26a3e3df1bfe98ca8cdf576':
+    if hashlib.sha256(script.read_bytes().replace(b'\r\n',b'\n')).hexdigest()!='99550dd04e2fce6f7195ec5017e1782035d7d0f473f20d079f7ba9d87bd6a2a2':
         raise ValueError('helper changed')
     return [os.path.join(os.environ['SystemRoot'],'System32','WindowsPowerShell','v1.0','powershell.exe'),
             '-NoProfile','-NonInteractive','-ExecutionPolicy','RemoteSigned','-File',str(script)]
@@ -357,19 +393,32 @@ def repair_worker():
     w.PostMessage(hwnd,REPAIRED,code,0)
 
 def repair():
-    global repairing
-    if repairing or pending:return
+    global repairing,feedback
+    if repairing:
+        repaint()
+        return
+    if pending:
+        feedback='复检完成后可再次点击修复。'
+        repaint()
+        return
     repairing=True
+    feedback=''
     repaint()
     threading.Thread(target=repair_worker,daemon=True).start()
 
 
 def scan():
-    global pending
-    if pending or repairing:return
-    pending=time.monotonic();refresh.set();repaint()
+    global pending,requested_at,feedback,feedback_error
+    if pending or repairing:
+        repaint()
+        return
+    pending=requested_at=time.monotonic()
+    feedback=''
+    feedback_error=False
+    refresh.set()
+    repaint()
 def act(key):
-    global only_errors,offset,viewed
+    global only_errors,offset,viewed,feedback,feedback_error
     if key.startswith('checks'):key='checks'
     if mode=='hover':
         display();goto(key if key in names or key in ('alerts','checks') else 'home');return
@@ -377,6 +426,21 @@ def act(key):
     elif key=='back':goto('history' if page=='event' else 'home')
     elif key=='logs':goto('home' if page=='history' else 'history')
     elif key=='check':scan()
+    elif key=='copy_probe' and viewed:
+        import win32clipboard as clipboard
+        record=probe_event(viewed[1][0])
+        if record:
+            try:
+                clipboard.OpenClipboard(hwnd)
+                try:
+                    clipboard.EmptyClipboard()
+                    clipboard.SetClipboardText(viewed[0]+'\n'+json.dumps(record,ensure_ascii=False,indent=2),c.CF_UNICODETEXT)
+                finally:clipboard.CloseClipboard()
+                feedback='完整诊断已复制'
+                feedback_error=False
+            except w.error:
+                feedback='剪贴板正在使用，请稍后重试。'
+                feedback_error=True
     elif key=='repair':repair()
     elif key in names or key in ('alerts','checks'):goto(key)
     elif key in ('all','errors'):
@@ -402,7 +466,7 @@ def menu():
             if choice==2:scan()
         if choice in (5,6,7):
             if choice==5:
-                if not options.get('probe') and w.MessageBox(hwnd,'每分钟通过本机代理访问 api.ipify.org，服务方会看到出口 IP。是否开启？',TITLE,0x24)!=6:return
+                if not options.get('probe') and w.MessageBox(hwnd,'每分钟通过本机代理检测出口。主站为 ipify，失败时会试 Cloudflare。检测服务会看到出口 IP。是否开启？',TITLE,0x24)!=6:return
                 options['probe']=not options.get('probe')
             if choice==6:
                 if options.get('expected'):options.pop('expected')
@@ -422,18 +486,22 @@ def menu():
             try:save_options()
             except OSError:w.MessageBox(hwnd,'本次设置无法保存。',TITLE,48)
             scan()
-        if choice==8:repair()
+        if choice==8:
+            display();goto('alerts' if snapshot.get('issues') else 'home')
+            repair()
         if choice==4 and not repairing:stopfile.touch();refresh.set()
     finally:inmenu=False;w.DestroyMenu(m)
 def proc(h,msg,wp,lp):
-    global anchor,away,hot,pressed,pending,lastcheck,offset,ready
-    global repairing
+    global anchor,away,hot,pressed,pending,offset,ready
+    global repairing,feedback,feedback_error
     if msg==REPAIRED:
         repairing=False
-        scan()
-        if wp!=2:
-            msgtext={0:'路径已更新并核验，正在复检。',3:'没有可安全迁移的旧规则。未创建或修改任何规则。'}.get(wp,'修复未完成。请核对签名、安装位置、权限和复检结果。')
-            w.MessageBox(0,msgtext,TITLE,0x40000|(48 if wp==1 else 64))
+        if wp==0:
+            scan()
+        else:
+            feedback={2:'已取消路径修复。',3:'应用路径已核对，未找到需要迁移的旧规则。'}.get(wp,'路径核对未完成。请复检，或查看当前告警。')
+            feedback_error=wp==1
+            repaint()
     elif msg==restart:ready=False;icon(True)
     elif msg==CALL:
         if lp==c.WM_MOUSEMOVE and mode!='panel' and not inmenu:
@@ -451,13 +519,23 @@ def proc(h,msg,wp,lp):
             if inside:away=0
             elif not away:away=time.monotonic()
             elif time.monotonic()-away>.35:hide()
-        if pending or lastcheck and time.monotonic()-lastcheck<4.5:repaint()
+        if pending and time.monotonic()-pending>95:
+            pending=0
+            feedback='复检等待超时，可点击「立即检查」重试。'
+            feedback_error=True
+            repaint()
+        elif pending:
+            repaint()
     elif msg==UPDATE:
         icon()
-        if pending and snapshot.get('manual'):
-            pending=0;lastcheck=time.monotonic() if not snapshot.get('issues') else 0
-            if snapshot.get('issues') and mode=='panel':goto('alerts')
-        if page=='history' and (pending or snapshot.get('manual') or snapshot.get('issues') or not history):read_history()
+        if pending and snapshot.get('manual_completed_at',0)>=pending:
+            pending=0
+            issues=snapshot.get('issues',[])
+            feedback_error=bool(issues)
+            feedback='复检完成 · '+('发现 %d 项，点击上方查看。'%len(issues) if issues else '未见异常')
+            if issues and mode=='panel':
+                goto('alerts')
+        if page=='history' and (pending or snapshot.get('manual') or snapshot.get('issues') or not history or snapshot.get('last_probe_diagnosis','')!=last_history_probe):read_history()
         repaint()
     elif msg==c.WM_PAINT:paint(h)
     elif msg==c.WM_ERASEBKGND:return 1
@@ -492,7 +570,7 @@ def start(worker,stop,log):
     wc=w.WNDCLASS();wc.hInstance=inst;wc.lpszClassName=CLASS;wc.lpfnWndProc=proc
     wc.hCursor=w.LoadCursor(0,c.IDC_ARROW);wc.hIcon=icons[1]
     w.RegisterClass(wc)
-    hwnd=w.CreateWindowEx(c.WS_EX_TOOLWINDOW,CLASS,TITLE,c.WS_POPUP,0,0,412,524,0,0,inst,None)
+    hwnd=w.CreateWindowEx(c.WS_EX_TOOLWINDOW,CLASS,TITLE,c.WS_POPUP,0,0,412,552,0,0,inst,None)
     icon(True)
     def run():
         try:worker()

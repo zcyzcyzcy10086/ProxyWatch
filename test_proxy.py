@@ -1,4 +1,7 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import patch
 import ProxyWatch as app
@@ -37,7 +40,7 @@ class Checks(unittest.TestCase):
     def test_probe(self):
         with patch.object(app,'audit_paths',return_value=[]), patch.object(app,'collect',return_value=({},[],8080,{1})), \
              patch.object(app,'firewall',return_value=[]), \
-             patch.object(app,'probe',return_value='192.0.2.1') as net:
+             patch.object(app,'probe',return_value=('192.0.2.1', None)) as net:
             with patch.dict(app.Tray.options, {}, clear=True):
                 app.worker(True)
                 net.assert_not_called()
@@ -55,3 +58,49 @@ class Checks(unittest.TestCase):
         data = b'{"hash":"'+b'A'*64+b'","items":[{"App":"Muse","Name":"fixture","New":"Muse.Root.exe"}]}'
         with patch('subprocess.run',return_value=Obj(stdout=data)), patch.object(app.Tray.w,'MessageBox',return_value=7):
             self.assertEqual(app.Tray.run_repair(),2)
+
+
+    def test_exit_fallback_keeps_primary_failure(self):
+        with patch.object(app, 'probe_site', side_effect=[
+            ('', {'url': app.PROBE_URLS[0], 'error': 'curl: (28) timeout', 'elapsed_ms': 8001}),
+            ('1.1.1.1', {'url': app.PROBE_URLS[1], 'error': '', 'elapsed_ms': 100}),
+        ]) as call:
+            ip, diagnosis = app.probe(8123)
+        self.assertEqual(ip, '1.1.1.1')
+        self.assertTrue(diagnosis['recovered'])
+        self.assertIn('(28)', diagnosis['attempts'][0]['error'])
+        self.assertTrue(all(c.args[1] == 8123 for c in call.call_args_list))
+
+    def test_probe_reports_schannel_error(self):
+        response = Obj(returncode=35, stdout=b'\nPROBE 200 000 0.001 0 0 2.5',
+                       stderr=b'curl: (35) schannel: TLS handshake failed')
+        with patch.object(app.subprocess, 'run', return_value=response) as run:
+            ip, diagnostic = app.probe_site(app.PROBE_URLS[0], 8123)
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index('--max-time') + 1], '8')
+        self.assertIn('http://127.0.0.1:8123', args)
+        self.assertEqual(ip, '')
+        self.assertEqual(diagnostic['curl_code'], 35)
+        self.assertEqual(diagnostic['proxy_http'], 200)
+        self.assertIn('handshake failed', diagnostic['error'])
+
+    def test_manual_completion_survives_auto_snapshot(self):
+        with patch.object(app.Tray, 'pending', 12), patch.object(app.Tray, 'feedback', ''), \
+             patch.object(app.Tray, 'snapshot', {'manual_completed_at': 12, 'manual': False, 'issues': []}), \
+             patch.object(app.Tray, 'icon'), patch.object(app.Tray, 'repaint'):
+            app.Tray.proc(0, app.Tray.UPDATE, 0, 0)
+            self.assertFalse(app.Tray.pending)
+            self.assertIn('未见异常', app.Tray.feedback)
+
+    def test_probe_diagnostic_is_readable_in_tray(self):
+        diagnostic = {'attempts': [{'url': app.PROBE_URLS[0],
+                      'error': 'curl: (28), timeout', 'elapsed_ms': 8001}], 'recovered': True}
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / 'events.log'
+            with patch.object(app, 'log', log):
+                app.append_event('2026-01-01T12:34:56', 'probe ' + json.dumps(diagnostic))
+            with patch.object(app.Tray, 'logfile', log, create=True):
+                app.Tray.read_history()
+                _, rows = app.Tray.history[0]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(app.Tray.probe_event(rows[0]), diagnostic)

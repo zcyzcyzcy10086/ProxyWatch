@@ -1,5 +1,11 @@
 param([switch]$Apply,[switch]$Watch,[guid]$Id,[string]$Expected,[switch]$Audit,[switch]$Library)
 $ErrorActionPreference='Stop'
+if($PSVersionTable.PSEdition -eq 'Desktop'){
+ foreach($module in @('Microsoft.PowerShell.Security','NetSecurity')){
+    $modulePath=Join-Path $PSHOME "Modules\$module\$module.psd1"
+    Import-Module -Name $modulePath -ErrorAction Stop
+ }
+}
 $catalog=@{
  Claude=@('Claude','pzs8sxrjxfjjc','Anthropic, PBC',@('app\Claude.exe'))
  Codex=@('OpenAI.Codex','2p2nqsd0c76g0','OpenAI OpCo, LLC',@('app\Codex.exe','app\resources\codex.exe','app\resources\codex-code-mode-host.exe'))
