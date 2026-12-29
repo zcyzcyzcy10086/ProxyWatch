@@ -1,5 +1,9 @@
 # ProxyWatch · Windows 代理监测
 
+> **Windows 10/11 x64 免安装测试版 `v0.2.1-beta.1`**
+>
+> [下载 Windows 版 ZIP](https://github.com/zcyzcyzcy10086/ProxyWatch/releases/download/v0.2.1-beta.1/ProxyWatch-v0.2.1-beta.1-windows-x64.zip) · [更新说明与校验文件](https://github.com/zcyzcyzcy10086/ProxyWatch/releases/tag/v0.2.1-beta.1) · [所有版本](https://github.com/zcyzcyzcy10086/ProxyWatch/releases)
+
 轻量托盘工具，适合用本机 HTTP 或混合端口的订阅用户。v0.2.1-beta.1 支持 Windows 10/11 x64。默认只读，不接管网络，不读取订阅链接，只有手动确认路径迁移才会修改已有防火墙规则，也不负责导入订阅或切换节点。
 
 ## 开始使用
