@@ -1,10 +1,16 @@
-# ProxyWatch · Windows 代理监测
+# ProxyWatch · Windows 托盘代理监测
+
+**ProxyWatch 帮你看清 Windows 上的代理有没有正常工作，以及常用 AI 应用的连接经过哪里。** 换节点、应用更新或网络突然异常时，鼠标移到托盘图标上，就能先看代理端口、应用连接、防火墙和公网出口状态。
+
+- **查连接路径**：查看 Claude、Codex、Antigravity、Muse 等应用是否走本机代理或虚拟网卡，发现疑似直连时提醒。
+- **查代理和出口**：检查代理端口是否监听、是否绑定在非本机地址。开启出口检测后，可以实测代理请求的公网 IP，并在固定出口发生变化时提醒。
+- **查更新后的防火墙规则**：检测已有规则是否仍指向旧程序路径，确认后可备份并迁移规则。
 
 > **Windows 10/11 x64 免安装测试版 `v0.2.1-beta.1`**
 >
 > [下载 Windows 版 ZIP](https://github.com/zcyzcyzcy10086/ProxyWatch/releases/download/v0.2.1-beta.1/ProxyWatch-v0.2.1-beta.1-windows-x64.zip) · [更新说明与校验文件](https://github.com/zcyzcyzcy10086/ProxyWatch/releases/tag/v0.2.1-beta.1) · [所有版本](https://github.com/zcyzcyzcy10086/ProxyWatch/releases)
 
-轻量托盘工具，适合用本机 HTTP 或混合端口的订阅用户。v0.2.1-beta.1 支持 Windows 10/11 x64。默认只读，不接管网络，不读取订阅链接，只有手动确认路径迁移才会修改已有防火墙规则，也不负责导入订阅或切换节点。
+日常监测以只读方式运行。适用于使用本机 HTTP 或混合代理端口的 Windows 10/11 x64 电脑。
 
 ## 开始使用
 
